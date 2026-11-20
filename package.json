@@ -1,6 +1,6 @@
 {
   "name": "signalk-telegram-notifications",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "simple package to send telegram notifications when an event is triggered",
   "main": "index.js",
   "keywords": [
