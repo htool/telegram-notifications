@@ -3,11 +3,15 @@ const TelegramBot = require('node-telegram-bot-api')
 const geolib = require('geolib')
 const PLUGIN_ID = 'telegram-notifications'
 const PLUGIN_NAME = 'Telegram notifications'
+const POLL_409_RETRY_MS = 60000
+const POLL_ERROR_RESTART_MS = 60000
+const POLL_409_MAX_RETRIES = 3
 var unsubscribes = []
 var bot
 var chatids
-var isBotPolling = false // To track if the bot is currently polling
-var reconnecting = false // New variable to track if we're currently reconnecting
+var reconnecting = false
+var stopping = false
+var pollRetryTimeout = null
 
 var buddiesState = {}
 
@@ -19,18 +23,157 @@ module.exports = function (app) {
   plugin.description =
     'A plugin to send telegram notifications when an event occurs'
 
-  plugin.start = function (options, restartPlugin) {
+  function formatPollingError (error) {
+    if (!error) return 'unknown error'
+    const status = error.response && error.response.statusCode
+    const msg = error.message || String(error)
+    return status ? msg + ' (status ' + status + ')' : msg
+  }
+
+  function is409Error (error) {
+    if (!error) return false
+    const status = error.response && error.response.statusCode
+    const msg = String((error && error.message) || error || '')
+    return (
+      status === 409 ||
+      /\b409\b/.test(msg) ||
+      /terminated by other getUpdates/i.test(msg)
+    )
+  }
+
+  function isCancellationError (error) {
+    const msg = String((error && error.message) || error || '')
+    return /polling (stop|restart)|cancelled|canceled/i.test(msg)
+  }
+
+  function currentlyPolling () {
+    return !!(bot && typeof bot.isPolling === 'function' && bot.isPolling())
+  }
+
+  // node-telegram-bot-api 0.51: stopPolling({cancel:true}) cancels the
+  // in-flight getUpdates but never sets _abort, so .finally() still
+  // schedules the next poll (~interval ms later) while we also startPolling.
+  function forceAbortPolling (target) {
+    const polling = target && target._polling
+    if (!polling) return
+    polling._abort = true
+    if (polling._pollingTimeout) {
+      clearTimeout(polling._pollingTimeout)
+      polling._pollingTimeout = null
+    }
+    polling._lastRequest = null
+  }
+
+  async function hardStopPolling (reason) {
+    if (!bot) return
+    forceAbortPolling(bot)
+    try {
+      await bot.stopPolling({ cancel: true, reason: reason || 'hard stop' })
+    } catch (err) {
+      app.debug('hardStopPolling: ' + formatPollingError(err))
+    }
+    forceAbortPolling(bot)
+  }
+
+  function clearPollRetry () {
+    if (pollRetryTimeout) {
+      clearTimeout(pollRetryTimeout)
+      pollRetryTimeout = null
+    }
+  }
+
+  function scheduleTimeout (fn, delay) {
+    clearPollRetry()
+    pollRetryTimeout = setTimeout(() => {
+      pollRetryTimeout = null
+      fn()
+    }, delay)
+  }
+
+  async function startPollingWithRetry (attempt) {
+    attempt = attempt || 0
+    if (!bot || stopping) return false
+    if (currentlyPolling()) {
+      app.debug('startPolling skipped: already polling')
+      return true
+    }
+    reconnecting = true
+    const polling = bot._polling
+    if (polling) polling._abort = false
+    try {
+      await bot.startPolling()
+      reconnecting = false
+      if (currentlyPolling()) {
+        app.debug('Telegram polling started')
+        app.setPluginStatus('Running')
+        return true
+      }
+      app.debug('startPolling resolved but bot.isPolling() is false')
+    } catch (error) {
+      app.error('Failed to start polling: ' + formatPollingError(error))
+      if (!stopping && is409Error(error) && attempt < POLL_409_MAX_RETRIES) {
+        const next = attempt + 1
+        app.debug(
+          '409 on startPolling, retry ' +
+            next +
+            '/' +
+            POLL_409_MAX_RETRIES +
+            ' in ' +
+            POLL_409_RETRY_MS +
+            ' ms'
+        )
+        await new Promise(resolve => {
+          scheduleTimeout(() => resolve(), POLL_409_RETRY_MS)
+        })
+        if (stopping || !bot) {
+          reconnecting = false
+          return false
+        }
+        reconnecting = false
+        return startPollingWithRetry(next)
+      }
+    }
+    reconnecting = false
+    return currentlyPolling()
+  }
+
+  function scheduleRestartAfterError (error) {
+    if (stopping || reconnecting) return
+    const delay = is409Error(error) ? POLL_409_RETRY_MS : POLL_ERROR_RESTART_MS
+    app.debug('Restarting Telegram polling in ' + delay + ' ms')
+    reconnecting = true
+    scheduleTimeout(async () => {
+      if (stopping || !bot) {
+        reconnecting = false
+        return
+      }
+      try {
+        await hardStopPolling('restart after polling error')
+        const ok = await startPollingWithRetry(0)
+        if (!ok && !stopping) {
+          app.error('Failed to restart Telegram polling')
+          app.setPluginStatus('Polling error')
+        }
+      } catch (err) {
+        reconnecting = false
+        app.error('Failed to restart Telegram polling: ' + formatPollingError(err))
+        app.setPluginStatus('Polling error')
+      }
+    }, delay)
+  }
+
+  plugin.start = async function (options, restartPlugin) {
     plugin.options = options
     chatids = options.chatids
     app.debug('Plugin started. Using chatids: ' + chatids.join(','))
     let token = options.bot.token
-    // Create a bot that uses 'polling' to fetch new updates
-    bot = new TelegramBot(token, { polling: true })
-    // app.debug('Options: ' + JSON.stringify(options));
+    stopping = false
+    reconnecting = false
+    clearPollRetry()
+    // Start getUpdates only after handlers are registered, so a leftover
+    // Telegram session can be retried on 409 without missing messages.
+    bot = new TelegramBot(token, { polling: false })
     options.notifications.forEach(option => listen(option))
-    // Add a connection check every 60 seconds
-    setInterval(checkTelegramConnection, 60000)
-    setInterval(restartConnection, 30000)
 
     let localSubscription = {
       context: 'vessels.self', // Get data for all contexts
@@ -297,90 +440,34 @@ module.exports = function (app) {
       sendMessage(reply, text)
       //type other code here
     })
+
     bot.on('polling_error', error => {
-      if (isBotPolling) {
-        app.error('Polling error occurred:', error)
-        app.setPluginStatus('Polling error')
-        app.debug('Attempting to restart polling after timeout...')
-        isBotPolling = false
-        setTimeout(() => {
-          bot.startPolling()
-        }, 60000) // Wait for 60 seconds before attempting to restart
+      if (stopping || isCancellationError(error)) {
+        app.debug('Polling error ignored: ' + formatPollingError(error))
+        return
       }
+      // 409: another getUpdates owns this token. Abort THIS loop immediately
+      // or .finally() keeps polling and we stack more TLS sessions.
+      if (is409Error(error)) {
+        forceAbortPolling(bot)
+        app.error('Polling error occurred: ' + formatPollingError(error))
+        app.setPluginStatus('Polling error')
+        if (!reconnecting) scheduleRestartAfterError(error)
+        return
+      }
+      if (reconnecting) {
+        app.debug('Polling error ignored (reconnect in progress): ' + formatPollingError(error))
+        return
+      }
+      app.error('Polling error occurred: ' + formatPollingError(error))
+      app.setPluginStatus('Polling error')
+      scheduleRestartAfterError(error)
     })
-    app.setPluginStatus('Running')
-  }
-
-  function restartConnection () {
-    isBotPolling = false
-    bot
-      .stopPolling()
-      .then(() => {
-        app.debug('Attempting to restart bot polling...')
-        setTimeout(() => {
-          bot
-            .stopPolling()
-            .then(() => {
-              app.debug('Previous bot polling stopped. Starting new session.')
-              bot.startPolling()
-            })
-            .catch(err => {
-              app.error('Error stopping current bot polling:', err)
-              app.debug("Restarting with 'restart: true'")
-              bot.startPolling({ restart: true })
-            })
-          isBotPolling = true
-        }, 5000) // Wait for 5 seconds before restarting
-      })
-      .catch(reconnectError => {
-        app.error('Failed to restart polling:', reconnectError)
-      })
-  }
-
-  function checkTelegramConnection () {
-    if (!isBotPolling) {
-      // We assume if not polling, we might need to check or restart
-      bot
-        .getMe()
-        .then(info => {
-          app.debug('Bot connection check: Bot is active.')
-          // If we thought we weren't polling but this succeeds, bot might have recovered or was misidentified
-          isBotPolling = true
-        })
-        .catch(error => {
-          app.error('Bot connection check failed:', error)
-          // Here you might want to attempt to restart the bot or handle the error
-          bot
-            .stopPolling()
-            .then(() => {
-              app.debug(
-                'Attempting to restart bot polling after connection check failure...'
-              )
-              setTimeout(() => {
-                bot
-                  .stopPolling()
-                  .then(() => {
-                    app.debug(
-                      'Previous bot polling stopped. Starting new session.'
-                    )
-                    bot.startPolling()
-                  })
-                  .catch(err => {
-                    app.error('Error stopping current bot polling:', err)
-                    app.debug("Restarting with 'restart: true'")
-                    bot.startPolling({ restart: true })
-                  })
-                isBotPolling = true
-              }, 5000) // Wait for 5 seconds before restarting
-            })
-            .catch(reconnectError => {
-              app.error('Failed to restart polling:', reconnectError)
-            })
-        })
+    const started = await startPollingWithRetry(0)
+    if (started) {
+      app.setPluginStatus('Running')
     } else {
-      app.debug(
-        'Bot connection check: Currently polling, connection assumed active.'
-      )
+      app.setPluginStatus('Polling error')
     }
   }
 
@@ -486,24 +573,22 @@ module.exports = function (app) {
     })
   }
 
-  plugin.stop = function () {
+  plugin.stop = async function () {
+    stopping = true
+    reconnecting = false
+    clearPollRetry()
     if (bot) {
-      bot
-        .stopPolling()
-        .then(() => {
-          app.debug('Bot polling stopped')
-        })
-        .catch(err => {
-          app.error('Error stopping bot polling: ' + err)
-        })
+      try {
+        bot.removeAllListeners()
+      } catch (err) {
+        app.debug('Error removing bot listeners: ' + err)
+      }
+      await hardStopPolling('plugin stop')
+      app.debug('Bot polling stopped')
+      bot = null
     }
-    bot
-      .stopPolling()
-      .then(() => {
-        console.log('Bot polling stopped')
-      })
-      .catch(err => console.error('Error stopping bot:', err))
     unsubscribes.forEach(f => f())
+    unsubscribes = []
     app.setPluginStatus('Stopped')
     app.debug('Plugin stopped')
   }
