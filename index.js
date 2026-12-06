@@ -3,17 +3,40 @@ const TelegramBot = require('node-telegram-bot-api')
 const geolib = require('geolib')
 const PLUGIN_ID = 'telegram-notifications'
 const PLUGIN_NAME = 'Telegram notifications'
-const POLL_409_RETRY_MS = 60000
-const POLL_ERROR_RESTART_MS = 60000
-const POLL_409_MAX_RETRIES = 3
+// Polling supervisor: never give up, exponential backoff capped at 5 min.
+const POLL_BACKOFF_BASE_MS = 5000
+const POLL_BACKOFF_CAP_MS = 300000
+// A 409 means another getUpdates session is still open; Telegram drops it
+// after the ~10 s long poll, so wait at least this long before retrying.
+const POLL_409_MIN_MS = 30000
+// Errors after the polling had been stable this long restart the backoff.
+const POLL_STABLE_MS = 120000
+// Outgoing messages are queued and retried with backoff for up to 30 min
+// (Starlink / DNS gaps), then dropped.
+const SEND_RETRY_BASE_MS = 5000
+const SEND_RETRY_CAP_MS = 120000
+const SEND_MAX_AGE_MS = 30 * 60 * 1000
+const SEND_QUEUE_MAX = 200
 var unsubscribes = []
 var bot
 var chatids
 var reconnecting = false
 var stopping = false
 var pollRetryTimeout = null
+var pollBackoffMs = 0
+var pollStartedOkAt = 0
+var pollErrorSeen = false
+var lastPollError = null
 
-var buddiesState = {}
+// path -> {state, id, message, timestamp} of the last notification seen
+var lastNotification = {}
+
+// Pending outgoing messages {chatid, message, firstAt, attempts}, kept at
+// module level so a plugin restart does not lose them.
+var sendQueue = []
+var sendTimer = null
+var sendBackoffMs = 0
+var sending = false
 
 module.exports = function (app) {
   var plugin = {}
@@ -43,7 +66,7 @@ module.exports = function (app) {
 
   function isCancellationError (error) {
     const msg = String((error && error.message) || error || '')
-    return /polling (stop|restart)|cancelled|canceled/i.test(msg)
+    return /polling (stop|restart)|restart after polling error|plugin stop|hard stop|cancelled|canceled/i.test(msg)
   }
 
   function currentlyPolling () {
@@ -90,76 +113,127 @@ module.exports = function (app) {
     }, delay)
   }
 
-  async function startPollingWithRetry (attempt) {
-    attempt = attempt || 0
-    if (!bot || stopping) return false
-    if (currentlyPolling()) {
-      app.debug('startPolling skipped: already polling')
-      return true
-    }
-    reconnecting = true
-    const polling = bot._polling
-    if (polling) polling._abort = false
-    try {
-      await bot.startPolling()
-      reconnecting = false
-      if (currentlyPolling()) {
-        app.debug('Telegram polling started')
-        app.setPluginStatus('Running')
-        return true
-      }
-      app.debug('startPolling resolved but bot.isPolling() is false')
-    } catch (error) {
-      app.error('Failed to start polling: ' + formatPollingError(error))
-      if (!stopping && is409Error(error) && attempt < POLL_409_MAX_RETRIES) {
-        const next = attempt + 1
-        app.debug(
-          '409 on startPolling, retry ' +
-            next +
-            '/' +
-            POLL_409_MAX_RETRIES +
-            ' in ' +
-            POLL_409_RETRY_MS +
-            ' ms'
-        )
-        await new Promise(resolve => {
-          scheduleTimeout(() => resolve(), POLL_409_RETRY_MS)
-        })
-        if (stopping || !bot) {
-          reconnecting = false
-          return false
-        }
-        reconnecting = false
-        return startPollingWithRetry(next)
-      }
-    }
-    reconnecting = false
-    return currentlyPolling()
+  function nextPollDelay (error) {
+    const stable = pollStartedOkAt && Date.now() - pollStartedOkAt > POLL_STABLE_MS
+    pollStartedOkAt = 0
+    pollBackoffMs = !pollBackoffMs || stable
+      ? POLL_BACKOFF_BASE_MS
+      : Math.min(pollBackoffMs * 2, POLL_BACKOFF_CAP_MS)
+    return is409Error(error) ? Math.max(pollBackoffMs, POLL_409_MIN_MS) : pollBackoffMs
   }
 
+  // One start attempt. node-telegram-bot-api resolves startPolling() after the
+  // first getUpdates and emits 'polling_error' (sets pollErrorSeen) when it fails.
+  async function tryStartPolling () {
+    if (!bot || stopping) return false
+    const polling = bot._polling
+    if (polling) polling._abort = false
+    pollErrorSeen = false
+    try {
+      await bot.startPolling()
+    } catch (error) {
+      pollErrorSeen = true
+      lastPollError = error
+      app.error('Failed to start polling: ' + formatPollingError(error))
+    }
+    if (stopping || !bot) return false
+    const ok = !pollErrorSeen && currentlyPolling()
+    if (ok) {
+      pollStartedOkAt = Date.now()
+      app.debug('Telegram polling started')
+      app.setPluginStatus('Running')
+    }
+    return ok
+  }
+
+  // Keeps restarting with exponential backoff (5 s .. 5 min) until polling works.
   function scheduleRestartAfterError (error) {
     if (stopping || reconnecting) return
-    const delay = is409Error(error) ? POLL_409_RETRY_MS : POLL_ERROR_RESTART_MS
-    app.debug('Restarting Telegram polling in ' + delay + ' ms')
+    forceAbortPolling(bot)
+    const delay = nextPollDelay(error)
+    app.error('Restarting Telegram polling in ' + Math.round(delay / 1000) + ' s')
     reconnecting = true
     scheduleTimeout(async () => {
       if (stopping || !bot) {
         reconnecting = false
         return
       }
+      let ok = false
       try {
         await hardStopPolling('restart after polling error')
-        const ok = await startPollingWithRetry(0)
-        if (!ok && !stopping) {
-          app.error('Failed to restart Telegram polling')
-          app.setPluginStatus('Polling error')
-        }
+        ok = await tryStartPolling()
       } catch (err) {
-        reconnecting = false
+        lastPollError = err
         app.error('Failed to restart Telegram polling: ' + formatPollingError(err))
-        app.setPluginStatus('Polling error')
+      }
+      reconnecting = false
+      if (!ok && !stopping && bot) {
+        app.setPluginStatus('Polling error, retrying')
+        scheduleRestartAfterError(lastPollError)
       }
     }, delay)
+  }
+
+  // ---- outgoing messages: queue + retry with backoff -------------------
+
+  function isPermanentSendError (error) {
+    const status = error && error.response && error.response.statusCode
+    // 400 bad request / 401 bad token / 403 blocked / 404: retrying cannot help
+    return status === 400 || status === 401 || status === 403 || status === 404
+  }
+
+  function scheduleSend (delay) {
+    if (sendTimer) return
+    sendTimer = setTimeout(() => {
+      sendTimer = null
+      processSendQueue()
+    }, delay)
+  }
+
+  async function processSendQueue () {
+    if (sending || stopping || !bot) return
+    sending = true
+    try {
+      while (sendQueue.length && bot && !stopping) {
+        const item = sendQueue[0]
+        if (Date.now() - item.firstAt > SEND_MAX_AGE_MS) {
+          app.error('Dropping Telegram message after 30 min of retries: ' + item.message)
+          sendQueue.shift()
+          continue
+        }
+        try {
+          await bot.sendMessage(item.chatid, item.message)
+          sendQueue.shift()
+          sendBackoffMs = 0
+          if (item.attempts > 0) {
+            app.debug('Telegram message delivered after ' + item.attempts + ' retries')
+          }
+        } catch (error) {
+          if (isPermanentSendError(error)) {
+            app.error('Telegram sendMessage rejected, dropped: ' + formatPollingError(error))
+            sendQueue.shift()
+            continue
+          }
+          item.attempts++
+          sendBackoffMs = sendBackoffMs
+            ? Math.min(sendBackoffMs * 2, SEND_RETRY_CAP_MS)
+            : SEND_RETRY_BASE_MS
+          if (item.attempts === 1) {
+            app.error('Telegram sendMessage failed, will retry: ' + formatPollingError(error))
+          }
+          scheduleSend(sendBackoffMs)
+          return
+        }
+      }
+    } finally {
+      sending = false
+    }
+  }
+
+  function sameNotification (a, b) {
+    if (a.message !== b.message) return false
+    if (a.id && b.id) return a.id === b.id
+    return a.timestamp === b.timestamp
   }
 
   plugin.start = async function (options, restartPlugin) {
@@ -169,6 +243,8 @@ module.exports = function (app) {
     let token = options.bot.token
     stopping = false
     reconnecting = false
+    pollBackoffMs = 0
+    pollStartedOkAt = 0
     clearPollRetry()
     // Start getUpdates only after handlers are registered, so a leftover
     // Telegram session can be retried on 409 without missing messages.
@@ -199,12 +275,22 @@ module.exports = function (app) {
             const path = v.path
             const value = v.value || {}
             const state = value.state
-            const prev = buddiesState[path]
-            buddiesState[path] = state
-            // only send on a state change into a filtered state
+            const cur = {
+              state: state,
+              id: value.id,
+              message: value.message,
+              timestamp: u.timestamp || v.timestamp
+            }
+            const prev = lastNotification[path]
+            lastNotification[path] = cur
+            // only send into a filtered state
             if (!stateFilter.includes(state)) return
-            if (prev === state) {
-              app.debug('Duplicate state %s for %s', state, path)
+            // Skip identical repeats: same state and same notification (id, or
+            // message+timestamp when the server gives no id). A new id or a
+            // changed message/timestamp is a new event and is sent, even if
+            // the state stayed 'alert'.
+            if (prev && prev.state === state && sameNotification(prev, cur)) {
+              app.debug('Duplicate notification %s for %s', state, path)
               return
             }
             const message = String(value.message || path).replace(/Your buddy /, '')
@@ -446,29 +532,27 @@ module.exports = function (app) {
         app.debug('Polling error ignored: ' + formatPollingError(error))
         return
       }
-      // 409: another getUpdates owns this token. Abort THIS loop immediately
-      // or .finally() keeps polling and we stack more TLS sessions.
-      if (is409Error(error)) {
-        forceAbortPolling(bot)
-        app.error('Polling error occurred: ' + formatPollingError(error))
-        app.setPluginStatus('Polling error')
-        if (!reconnecting) scheduleRestartAfterError(error)
-        return
-      }
+      pollErrorSeen = true
+      lastPollError = error
+      // Any error: abort this loop at once (or .finally() keeps polling and
+      // stacks sessions) and let the supervisor restart with backoff.
+      forceAbortPolling(bot)
       if (reconnecting) {
-        app.debug('Polling error ignored (reconnect in progress): ' + formatPollingError(error))
+        // a restart attempt is in flight; it checks pollErrorSeen itself
+        app.debug('Polling error during restart: ' + formatPollingError(error))
         return
       }
       app.error('Polling error occurred: ' + formatPollingError(error))
-      app.setPluginStatus('Polling error')
+      app.setPluginStatus('Polling error, retrying')
       scheduleRestartAfterError(error)
     })
-    const started = await startPollingWithRetry(0)
-    if (started) {
-      app.setPluginStatus('Running')
-    } else {
-      app.setPluginStatus('Polling error')
+    const started = await tryStartPolling()
+    if (!started && !stopping && !reconnecting) {
+      app.setPluginStatus('Polling error, retrying')
+      scheduleRestartAfterError(lastPollError)
     }
+    // Messages queued before a plugin restart go out now.
+    processSendQueue()
   }
 
   function elementName (element) {
@@ -567,16 +651,26 @@ module.exports = function (app) {
     if (message == '') {
       message = 'No info for ' + text
     }
-    chatids.forEach(chatid => {
-      app.debug('Sending ' + chatid + ': ' + message)
-      bot.sendMessage(chatid, message)
+    ;(chatids || []).forEach(chatid => {
+      app.debug('Queueing ' + chatid + ': ' + message)
+      if (sendQueue.length >= SEND_QUEUE_MAX) {
+        const dropped = sendQueue.shift()
+        app.error('Telegram queue full, dropped oldest: ' + dropped.message)
+      }
+      sendQueue.push({ chatid: chatid, message: message, firstAt: Date.now(), attempts: 0 })
     })
+    processSendQueue()
   }
 
   plugin.stop = async function () {
     stopping = true
     reconnecting = false
     clearPollRetry()
+    if (sendTimer) {
+      clearTimeout(sendTimer)
+      sendTimer = null
+    }
+    sending = false
     if (bot) {
       try {
         bot.removeAllListeners()
